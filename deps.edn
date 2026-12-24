@@ -64,5 +64,8 @@
         org.clojure/clojure {:mvn/version "1.12.8"},
         ;; Messaging: All messaging over the transport uses core.async to
         ;; hand-over work
-        org.clojure/core.async {:mvn/version "1.9.865"}},
+        org.clojure/core.async {:mvn/version "1.9.865"},
+        ;; Protocol contracts: MCP error codes, version negotiation and
+        ;; result constructors (brings malli)
+        io.github.hive-agi/propolis {:mvn/version "0.1.6"}},
  :paths ["src" "resources"]}

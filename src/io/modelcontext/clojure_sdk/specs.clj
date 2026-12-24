@@ -29,7 +29,9 @@
 ;; in the JSON-RPC spec.
 
 ;; Protocol constants
-(def supported-protocol-versions ["2025-03-26" "2024-11-05"])
+;; Newest first. Every entry is a legacy revision of propolis.mcp.revisions,
+;; whose propolis.mcp.results shape the server's answers for it.
+(def supported-protocol-versions ["2025-06-18" "2025-03-26" "2024-11-05"])
 ;; [tag: version_negotiation]
 ;;
 ;; (From [[/specification/draft/basic/lifecycle.mdx::Version Negotiation]])

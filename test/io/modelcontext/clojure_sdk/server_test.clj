@@ -190,7 +190,7 @@
                        :clientInfo {:name "ExampleClient", :version "1.0.0"}}))
         (is (= (jsonrpc.responses/response
                  1
-                 {:protocolVersion "2025-03-26",
+                 {:protocolVersion "2025-06-18",
                   :capabilities {:tools {}, :resources {}, :prompts {}},
                   :serverInfo {:name "test-server", :version "1.0.0"}})
                (h/take-or-timeout (:output-ch server) 200))))
@@ -439,7 +439,8 @@
                                  :properties {"result" {:type "number"}}}}
             handler-response {:result 42}
             coerced (server/coerce-tool-response tool handler-response)]
-        (is (= {:content [{:result 42}], :structuredContent [{:result 42}]}
+        (is (= {:content [{:type "text", :text "{\"result\":42}"}],
+                :structuredContent {"result" 42}}
                coerced))
         (is (contains? coerced :structuredContent)
             "Should include structuredContent when tool has outputSchema")))))
