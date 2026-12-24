@@ -1,10 +1,15 @@
 (ns io.modelcontext.clojure-sdk.server
   (:require [clojure.core.async :as async]
+            [clojure.walk :as walk]
             [io.modelcontext.clojure-sdk.mcp.errors :as mcp.errors]
             [io.modelcontext.clojure-sdk.specs :as specs]
+            [jsonista.core :as json]
             [jsonrpc4clj.coercer :as coercer]
             [jsonrpc4clj.server :as jsonrpc.server]
-            [me.vedang.logger.interface :as log]))
+            [me.vedang.logger.interface :as log]
+            [propolis.core.errors :as errors]
+            [propolis.mcp.results :as results]
+            [propolis.mcp.revisions :as revisions]))
 
 ;;; Helpers
 ;; Logging and Spec Checking
@@ -39,12 +44,16 @@
     client-id))
 
 (defn- supported-protocol-version
-  "Return the version of MCP protocol as part of connection initialization."
+  "Return the version of MCP protocol as part of connection initialization:
+  the requested one when supported, otherwise the newest supported."
   [version]
   ;; [ref: version_negotiation]
-  (if ((set specs/supported-protocol-versions) version)
-    version
-    (first specs/supported-protocol-versions)))
+  (let [agreed (revisions/negotiate specs/supported-protocol-versions
+                                    :initialize
+                                    version)]
+    (if (errors/error? agreed)
+      (first specs/supported-protocol-versions)
+      agreed)))
 
 (defn- handle-initialize
   [context params]
@@ -52,14 +61,14 @@
         client-capabilities (:capabilities params)
         server-info (:server-info context)
         server-capabilities @(:capabilities context)
-        client-id (store-client-info! context client-info client-capabilities)]
+        client-id (store-client-info! context client-info client-capabilities)
+        revision (supported-protocol-version (:protocolVersion params))]
     (log/trace :fn :handle-initialize
                :msg "[Initialize] Client connected!"
                :client-info client-info
                :client-id client-id)
-    {:protocolVersion (supported-protocol-version (:protocolVersion params)),
-     :capabilities server-capabilities,
-     :serverInfo server-info}))
+    (when-let [protocol (:protocol context)] (reset! protocol revision))
+    (results/initialize-result revision server-capabilities server-info)))
 
 (defn- handle-ping [_context _params] (log/trace :fn :handle-ping) "pong")
 
@@ -68,15 +77,92 @@
   (log/trace :fn :handle-list-tools)
   {:tools (mapv :tool (vals @(:tools context)))})
 
+(defn- agreed-revision
+  "The revision the client agreed at initialize (stored at (:protocol
+  context)); before an initialize, the server's newest, the one negotiation
+  answers a client that names none it supports."
+  [context]
+  (or (some-> (:protocol context)
+              deref)
+      (first specs/supported-protocol-versions)))
+
+(defn- content-block? [x] (and (map? x) (contains? x :type)))
+
+(defn- structured-only?
+  "True when the handler answered a bare value instead of content blocks."
+  [response]
+  (and (map? response)
+       (not (content-block? response))
+       (not (contains? response :content))
+       (not (contains? response :structuredContent))))
+
+(defn- structured-value
+  "The structuredContent value of a tool with an outputSchema: the handler's
+  :structuredContent, else its bare map, else nil. Content blocks are not
+  structured data: wrapping them would invent a value that cannot conform to
+  the tool's outputSchema, so the result carries content only."
+  [response]
+  (cond (and (map? response) (contains? response :structuredContent))
+          (:structuredContent response)
+        (structured-only? response) (dissoc response :_meta)
+        :else nil))
+
+(defn- json-key
+  "The JSON object key of a map key: a keyword keeps its namespace (:a/b ->
+  \"a/b\"), anything else is str'd. The one key function of both the JSON
+  text and structuredContent, so the two always agree."
+  [k]
+  (if (keyword? k) (subs (str k) 1) (str k)))
+
+(def ^:private json-mapper (json/object-mapper {:encode-key-fn json-key}))
+
+(defn- json-keys
+  "`x` with every map key, at any depth, replaced by its json-key."
+  [x]
+  (walk/postwalk
+    (fn [v] (if (map? v) (into {} (map (fn [[k v']] [(json-key k) v'])) v) v))
+    x))
+
 (defn coerce-tool-response
-  "Coerces a tool response into the expected format.
+  "Coerces a tool response into an MCP CallToolResult shaped for `revision`
+   (default: the server's newest supported revision).
    If the response is not sequential, wraps it in a vector.
-   If the tool has an outputSchema, adds structuredContent."
-  [tool response]
-  (let [response (if (sequential? response) (vec response) [response])
-        base-map {:content response}]
-    ;; @TODO: [ref: structured-content-should-match-output-schema-exactly]
-    (cond-> base-map (:outputSchema tool) (assoc :structuredContent response))))
+   If the tool has an outputSchema, adds structuredContent as a JSON object
+   with string keys: a bare map answered by the handler (its JSON text becomes
+   the content) or the handler's :structuredContent. A handler that answers
+   content blocks gets no structuredContent, and neither does a revision
+   whose schema has no structuredContent (propolis.mcp.results drops it).
+   Preserves _meta field from response for bidirectional async communication.
+
+   IMPORTANT: Uses string key \"_meta\" not keyword :_meta because jsonrpc4clj's
+   camelCase converter (csk/->camelCaseString) strips underscore prefixes from
+   keywords, turning :_meta into \"meta\". String keys bypass this conversion."
+  ([tool response]
+   (coerce-tool-response (first specs/supported-protocol-versions)
+                         tool
+                         response))
+  ([revision tool response]
+   (let [;; Handle case where response is a map with :_meta (keyword from
+         ;; handler)
+         meta-data (when (map? response) (:_meta response))
+         ;; Extract content - if response is a map with content keys, use
+         ;; them
+         content (cond (and (map? response) (:content response)) (:content
+                                                                   response)
+                       (sequential? response) (vec response)
+                       :else [response])
+         content (if (sequential? content) (vec content) [content])
+         structured (when (:outputSchema tool) (structured-value response))
+         content (if (and structured (structured-only? response))
+                   [{:type "text",
+                     :text (json/write-value-as-string structured json-mapper)}]
+                   content)
+         result
+           (results/call-tool-result revision content {:structured structured})]
+     (cond-> result
+       (contains? result :structuredContent) (update :structuredContent
+                                                     json-keys)
+       meta-data (assoc "_meta" meta-data)))))
 
 (defn- handle-call-tool
   [context params]
@@ -85,12 +171,15 @@
              :args (:arguments params))
   (let [tools @(:tools context)
         tool-name (:name params)
-        arguments (:arguments params)]
+        arguments (:arguments params)
+        revision (agreed-revision context)]
     (if-let [{:keys [tool handler]} (get tools tool-name)]
-      (try (coerce-tool-response tool (handler arguments))
+      (try (coerce-tool-response revision tool (handler arguments))
            (catch Exception e
-             {:content [{:type "text", :text (str "Error: " (.getMessage e))}],
-              :isError true}))
+             (results/call-tool-result revision
+                                       [{:type "text",
+                                         :text (str "Error: " (.getMessage e))}]
+                                       {:error? true})))
       (do
         (log/debug :fn :handle-call-tool :tool tool-name :error :tool-not-found)
         {:error (mcp.errors/body :tool-not-found {:tool-name tool-name})}))))
